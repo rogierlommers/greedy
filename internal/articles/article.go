@@ -1,32 +1,31 @@
 package articles
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"time"
 
-	"github.com/badoux/goscraper"
-	log "github.com/sirupsen/logrus"
-
-	"github.com/boltdb/bolt"
 	"github.com/gorilla/feeds"
 	"github.com/rogierlommers/greedy/internal/common"
+	log "github.com/sirupsen/logrus"
+	bolt "go.etcd.io/bbolt"
 )
 
 const (
 	bucketName      = "articles"
-	keep            = 100   // amount of records to keep on disk
-	numberInRSS     = 25    // amount of records to display in feed
-	scheduleCleanup = 86400 // 1 day
+	keep            = 100            // amount of records to keep on disk
+	numberInRSS     = 25             // amount of records to display in feed
+	numberOnIndex   = 100            // amount of records listed on the index page
+	cleanupInterval = 24 * time.Hour // time between two cleanups
 )
 
 var (
-	db         *bolt.DB
-	open       bool
-	httpClient *http.Client
-	s          Stats
+	db *bolt.DB
+	s  Stats
 )
 
 // Article holds information about saved URL
@@ -38,64 +37,63 @@ type Article struct {
 	Added       time.Time
 }
 
-// NewClient creates http client with timeout
-func NewClient() {
-	httpClient = &http.Client{
-		Timeout: time.Duration(5) * time.Second,
-	}
-}
-
-// Open creates database and opens it
-func Open() (err error) {
-	config := &bolt.Options{Timeout: 1 * time.Second}
-	db, err = bolt.Open(common.Databasefile, 0600, config)
+// Open opens (and if needed creates) the database at path.
+func Open(path string) error {
+	var err error
+	db, err = bolt.Open(path, 0600, &bolt.Options{Timeout: 1 * time.Second})
 	if err != nil {
-		log.Panicf("error creating bolt database: %s", err)
+		return fmt.Errorf("open bolt database %q: %w", path, err)
 	}
 
-	// create initial bucket (if not exists)
-	db.Update(func(tx *bolt.Tx) error {
+	err = db.Update(func(tx *bolt.Tx) error {
 		_, err := tx.CreateBucketIfNotExists([]byte(bucketName))
-		if err != nil {
-			return fmt.Errorf("create bucket: %s", err)
-		}
-		return nil
+		return err
 	})
+	if err != nil {
+		db.Close()
+		db = nil
+		return fmt.Errorf("create bucket: %w", err)
+	}
 
 	log.Infof("bucket initialized with %d records", count())
-	open = true
 	return nil
 }
 
-// Close closes database
+// Close closes the database.
 func Close() {
-	open = false
-	db.Close()
+	if db == nil {
+		return
+	}
+	if err := db.Close(); err != nil {
+		log.Errorf("error closing database: %s", err)
+	}
+	db = nil
 }
 
-func getArticles(amount int) (articleList []Article) {
-	articleList = make([]Article, 0, 0)
+// getArticles returns up to amount articles, newest first. A negative amount returns all of them.
+func getArticles(amount int) []Article {
+	articleList := make([]Article, 0)
 
-	db.View(func(tx *bolt.Tx) error {
+	err := db.View(func(tx *bolt.Tx) error {
 		c := tx.Bucket([]byte(bucketName)).Cursor()
-		var x = 0
-		for _, v := c.Last(); x != amount; _, v = c.Prev() {
-			var a *Article
+		for k, v := c.Last(); k != nil && (amount < 0 || len(articleList) < amount); k, v = c.Prev() {
 			a, err := decode(v)
 			if err != nil {
-				return err
+				log.Errorf("skipping undecodable record %x: %s", k, err)
+				continue
 			}
 			articleList = append(articleList, *a)
-			x++
 		}
 		return nil
 	})
+	if err != nil {
+		log.Errorf("error reading articles: %s", err)
+	}
 	return articleList
 }
 
-// DisplayRSS generates RSS feed and writes to ResponseWriter
+// DisplayRSS generates the Atom feed and writes it to the ResponseWriter.
 func DisplayRSS(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
 	feed := &feeds.Feed{
 		Title:       "your greedy's personal rss feed",
 		Link:        &feeds.Link{Href: common.FeedsLink},
@@ -104,159 +102,150 @@ func DisplayRSS(w http.ResponseWriter, r *http.Request) {
 			Name:  common.FeedsAuthorName,
 			Email: common.FeedsAuthorEmail,
 		},
-		Created: now,
+		Created: time.Now(),
 	}
 
-	db.View(func(tx *bolt.Tx) error {
-		c := tx.Bucket([]byte(bucketName)).Cursor()
-		count := 0
-		for k, v := c.Last(); k != nil; k, v = c.Prev() {
-			if count >= numberInRSS {
-				break
-			}
+	for _, a := range getArticles(numberInRSS) {
+		feed.Add(&feeds.Item{
+			Title:       a.Title,
+			Link:        &feeds.Link{Href: a.URL},
+			Description: a.Description,
+			Created:     a.Added,
+			Id:          strconv.Itoa(a.ID),
+		})
+	}
 
-			var a *Article
-			a, err := decode(v)
-			if err != nil {
-				return err
-			}
-
-			newItem := feeds.Item{
-				Title:       a.Title,
-				Link:        &feeds.Link{Href: a.URL},
-				Description: a.Description,
-				Created:     a.Added,
-				Id:          strconv.Itoa(a.ID),
-			}
-			feed.Add(&newItem)
-			count++
-		}
-
-		// update stats
-		s.setLastCrawler(r.UserAgent())
-		s.incCrawlCount()
-		return nil
-	})
-
-	rss, err := feed.ToAtom()
+	atom, err := feed.ToAtom()
 	if err != nil {
 		log.Errorf("error while generating RSS feed: %s", err)
+		http.Error(w, "could not generate feed", http.StatusInternalServerError)
 		return
 	}
-	w.Write([]byte(rss))
+
+	s.recordCrawl(r.UserAgent())
+	w.Header().Set("Content-Type", "application/atom+xml; charset=utf-8")
+	w.Write([]byte(atom))
 }
 
 func count() (amount int) {
 	db.View(func(tx *bolt.Tx) error {
-		c := tx.Bucket([]byte(bucketName)).Cursor()
-		amount = c.Bucket().Stats().KeyN
+		amount = tx.Bucket([]byte(bucketName)).Stats().KeyN
 		return nil
 	})
 	return amount
 }
 
 func decode(data []byte) (*Article, error) {
-	var a *Article
-	err := json.Unmarshal(data, &a)
-	if err != nil {
+	var a Article
+	if err := json.Unmarshal(data, &a); err != nil {
 		return nil, err
 	}
-	return a, nil
+	return &a, nil
 }
 
-// Scrape gathers information about new article
-func (a *Article) Scrape() error {
-	// time function duration
+// Scrape fetches the article's page and fills in its title and description.
+// When the page cannot be fetched, a placeholder title is set instead.
+func (a *Article) Scrape(ctx context.Context) {
 	start := time.Now()
-	log.Infof("start scraping article [id: %d] [url: %s]", a.ID, a.URL)
+	log.Infof("start scraping article [url: %s]", a.URL)
 
-	s, err := goscraper.Scrape(a.URL, 5)
-	if err != nil {
+	meta, err := fetchMeta(ctx, scrapeClient, a.URL)
+	switch {
+	case err != nil:
 		a.Title = fmt.Sprintf("[Greedy] scrape failed: %q", a.URL)
 		a.Description = fmt.Sprintf("Scraping failed for url %q", a.URL)
-		log.Errorf("scrape error: %s", err)
-	} else {
-		a.Title = fmt.Sprintf("[Greedy] %s", s.Preview.Title)
-		a.Description = s.Preview.Description
+		log.Errorf("scrape error [url: %s]: %s", a.URL, err)
+	case meta.Title == "":
+		a.Title = fmt.Sprintf("[Greedy] %s", getHostnameFromUrl(a.URL))
+		a.Description = meta.Description
+	default:
+		a.Title = fmt.Sprintf("[Greedy] %s", meta.Title)
+		a.Description = meta.Description
 	}
 
-	// debugging info
-	elapsed := time.Since(start)
-	log.Infof("scraping done [id: %d] [title: %q] [elapsed: %s]", a.ID, a.Title, elapsed)
-	return nil
+	log.Infof("scraping done [title: %q] [elapsed: %s]", a.Title, time.Since(start))
 }
 
 func (a *Article) encode() ([]byte, error) {
-	enc, err := json.Marshal(a)
-	if err != nil {
-		return nil, err
-	}
-	return enc, nil
+	return json.Marshal(a)
 }
 
-// Save saves new article into db
-func (a *Article) Save() error {
-	if !open {
-		return fmt.Errorf("db must be opened before saving")
+// Save scrapes the article and stores it as a new record. The page is
+// fetched before the write transaction starts, so a slow site never holds
+// the database lock.
+func (a *Article) Save(ctx context.Context) error {
+	if db == nil {
+		return errors.New("db must be opened before saving")
 	}
-	err := db.Update(func(tx *bolt.Tx) error {
+
+	a.Scrape(ctx)
+
+	return db.Update(func(tx *bolt.Tx) error {
 		articles := tx.Bucket([]byte(bucketName))
 
-		// Generate ID for the article.
-		id, _ := articles.NextSequence()
-		log.Infof("new sequence article: %d", id)
-		a.ID = int(id)
-
-		// scrape
-		err := a.Scrape()
+		id, err := articles.NextSequence()
 		if err != nil {
-			log.Errorf("scraping error: %s", err)
+			return fmt.Errorf("could not generate id: %w", err)
 		}
+		a.ID = int(id)
 
 		enc, err := a.encode()
 		if err != nil {
-			return fmt.Errorf("could not encode article: %s", err)
+			return fmt.Errorf("could not encode article: %w", err)
 		}
 
-		err = articles.Put(itob(a.ID), enc)
-		return err
+		log.Infof("saving article [id: %d] [url: %s]", a.ID, a.URL)
+		return articles.Put(itob(a.ID), enc)
 	})
-	return err
 }
 
+// cleanUp deletes all but the newest numberToKeep records and returns how many it deleted.
 func cleanUp(numberToKeep int) int {
-	var (
-		count   = 0
-		deleted = 0
-	)
+	deleted := 0
 
-	db.Update(func(tx *bolt.Tx) error {
-		c := tx.Bucket([]byte(bucketName)).Cursor()
+	err := db.Update(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(bucketName))
 
+		// collect first, delete afterwards: deleting while a cursor walks the bucket can skip records
+		var old [][]byte
+		seen := 0
+		c := bucket.Cursor()
 		for k, _ := c.Last(); k != nil; k, _ = c.Prev() {
-			count++
-			if count > numberToKeep {
-				err := c.Delete()
-				if err != nil {
-					log.Errorf("error deleting record while cleanup: %q", err)
-				} else {
-					deleted++
-				}
+			seen++
+			if seen > numberToKeep {
+				old = append(old, append([]byte(nil), k...))
 			}
+		}
+
+		for _, k := range old {
+			if err := bucket.Delete(k); err != nil {
+				return fmt.Errorf("delete record %x: %w", k, err)
+			}
+			deleted++
 		}
 		return nil
 	})
+	if err != nil {
+		log.Errorf("error during cleanup: %s", err)
+		return 0
+	}
 	return deleted
 }
 
-// ScheduleCleanup removes old records
-func ScheduleCleanup() {
+// ScheduleCleanup removes old records now and then once per interval, until ctx is cancelled.
+func ScheduleCleanup(ctx context.Context) {
 	go func() {
-		log.Infof("scheduled cleanup, every %d seconds, remove more than %d records", scheduleCleanup, keep)
+		log.Infof("scheduled cleanup every %s, keeping the newest %d records", cleanupInterval, keep)
+		ticker := time.NewTicker(cleanupInterval)
+		defer ticker.Stop()
+
 		for {
-			deleted := cleanUp(keep)
-			log.Infof("deleted %d records from database", deleted)
-			time.Sleep(scheduleCleanup * time.Second)
+			log.Infof("deleted %d records from database", cleanUp(keep))
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
 }

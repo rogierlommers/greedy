@@ -1,16 +1,27 @@
 package reminders
 
 import (
+	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"net/smtp"
+	"strings"
+	"time"
 
 	"github.com/rogierlommers/greedy/internal/common"
 	"github.com/rogierlommers/greedy/internal/render"
 	"github.com/sirupsen/logrus"
 )
 
-var r *Reminder
+const (
+	smtpPort          = 587
+	maxSubjectRunes   = 150
+	errNotConfigured  = "reminders are not configured (set GREEDY_SMTP_HOST and GREEDY_TO_EMAIL)"
+	errReminderFailed = "unable to send reminder"
+)
+
+var cfg = &Reminder{}
 
 type Reminder struct {
 	ToEmail      string
@@ -21,8 +32,7 @@ type Reminder struct {
 }
 
 func NewClient() {
-
-	r = &Reminder{
+	cfg = &Reminder{
 		ToEmail:      common.ToEmail,
 		FromEmail:    common.FromEmail,
 		SMTPHost:     common.SMTPHost,
@@ -30,89 +40,95 @@ func NewClient() {
 		SMTPPassword: common.SMTPPassword,
 	}
 
-	logrus.Infof("reminders initialized for %s", r.ToEmail)
+	if cfg.SMTPHost == "" || cfg.ToEmail == "" {
+		logrus.Warn(errNotConfigured)
+		return
+	}
+	logrus.Infof("reminders initialized for %s", cfg.ToEmail)
 }
 
-// AddReminderByURL adds a reminder
+// AddReminderByURL emails a reminder containing the given url.
 func AddReminderByURL(w http.ResponseWriter, r *http.Request) {
-	urlTosend := r.FormValue("url")
-
-	if len(urlTosend) == 0 || urlTosend == "about:blank" {
-		renderObject := map[string]interface{}{
-			"IsErrorPage":  "true",
-			"errorMessage": "unable to insert empty or about:blank page",
-		}
-		render.DisplayPage(w, r, renderObject)
-		return
-	}
-
-	err := sendReminder(urlTosend)
+	u, err := common.ParseWebURL(r.FormValue("url"))
 	if err != nil {
-		renderObject := map[string]interface{}{
-			"IsErrorPage":  "true",
-			"errorMessage": err,
-		}
-
-		render.DisplayPage(w, r, renderObject)
+		render.DisplayError(w, r, http.StatusBadRequest, "unable to remind this page: "+err.Error())
 		return
 	}
-
-	renderObject := map[string]interface{}{
-		"IsConfirmation": "true",
-		"hostname":       urlTosend,
-	}
-
-	render.DisplayPage(w, r, renderObject)
+	remind(w, r, u.String())
 }
 
-// AddReminderByText adds a reminder
+// AddReminderByText emails a reminder containing the given text.
 func AddReminderByText(w http.ResponseWriter, r *http.Request) {
-	text := r.FormValue("text")
-
-	if len(text) == 0 || text == "about:blank" {
-		renderObject := map[string]interface{}{
-			"IsErrorPage":  "true",
-			"errorMessage": "unable to remind empty text or about:blank page",
-		}
-		render.DisplayPage(w, r, renderObject)
+	text := strings.TrimSpace(r.FormValue("text"))
+	if text == "" {
+		render.DisplayError(w, r, http.StatusBadRequest, "unable to remind empty text")
 		return
 	}
-
-	err := sendReminder(text)
-	if err != nil {
-		renderObject := map[string]interface{}{
-			"IsErrorPage":  "true",
-			"errorMessage": err,
-		}
-
-		render.DisplayPage(w, r, renderObject)
-		return
-	}
-
-	renderObject := map[string]interface{}{
-		"IsConfirmation": "true",
-		"hostname":       text,
-	}
-
-	render.DisplayPage(w, r, renderObject)
+	remind(w, r, text)
 }
 
-func sendReminder(urlTosend string) error {
-
-	auth := smtp.PlainAuth("", r.SMTPUser, r.SMTPPassword, r.SMTPHost)
-
-	from := fmt.Sprintf("From: <%s>\r\n", r.FromEmail)
-	to := fmt.Sprintf("To: <%s>\r\n", r.ToEmail)
-	subject := "Subject: Reminder: " + urlTosend + "\r\n"
-	body := "Reminder\r\n" + urlTosend + "\r\n"
-	msg := from + to + subject + "\r\n" + body
-
-	hostPort := fmt.Sprintf("%s:%d", r.SMTPHost, 587)
-
-	err := smtp.SendMail(hostPort, auth, r.ToEmail, []string{r.ToEmail}, []byte(msg))
-	if err != nil {
-		return err
+func remind(w http.ResponseWriter, r *http.Request, content string) {
+	if err := sendReminder(content); err != nil {
+		logrus.Errorf("error sending reminder: %s", err)
+		message := errReminderFailed
+		if errors.Is(err, errUnconfigured) {
+			message = errNotConfigured
+		}
+		render.DisplayError(w, r, http.StatusInternalServerError, message)
+		return
 	}
 
-	return nil
+	render.DisplayPage(w, r, map[string]interface{}{
+		"IsConfirmation": true,
+		"hostname":       content,
+	})
+}
+
+var errUnconfigured = errors.New(errNotConfigured)
+
+func sendReminder(content string) error {
+	if cfg.SMTPHost == "" || cfg.ToEmail == "" {
+		return errUnconfigured
+	}
+
+	from := cfg.FromEmail
+	if from == "" {
+		from = cfg.ToEmail
+	}
+
+	var auth smtp.Auth
+	if cfg.SMTPUser != "" {
+		auth = smtp.PlainAuth("", cfg.SMTPUser, cfg.SMTPPassword, cfg.SMTPHost)
+	}
+
+	msg := buildMessage(from, cfg.ToEmail, content, time.Now())
+	hostPort := fmt.Sprintf("%s:%d", cfg.SMTPHost, smtpPort)
+	return smtp.SendMail(hostPort, auth, from, []string{cfg.ToEmail}, msg)
+}
+
+// buildMessage builds the email. The user-supplied content goes into the
+// subject only as one encoded line, so it can never add header lines.
+func buildMessage(from, to, content string, now time.Time) []byte {
+	subject := strings.Join(strings.Fields(content), " ")
+	if runes := []rune(subject); len(runes) > maxSubjectRunes {
+		subject = string(runes[:maxSubjectRunes]) + "…"
+	}
+
+	body := strings.ReplaceAll(content, "\r\n", "\n")
+	body = strings.ReplaceAll(body, "\r", "\n")
+	body = strings.ReplaceAll(body, "\n", "\r\n")
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "From: <%s>\r\n", from)
+	fmt.Fprintf(&b, "To: <%s>\r\n", to)
+	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", "Reminder: "+subject))
+	fmt.Fprintf(&b, "Date: %s\r\n", now.Format(time.RFC1123Z))
+	b.WriteString("MIME-Version: 1.0\r\n")
+	b.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
+	b.WriteString("Content-Transfer-Encoding: 8bit\r\n")
+	b.WriteString("\r\n")
+	b.WriteString("Reminder\r\n")
+	b.WriteString(body)
+	b.WriteString("\r\n")
+	return []byte(b.String())
 }

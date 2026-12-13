@@ -7,10 +7,12 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func getHostnameFromUrl(addedUrl string) (hostname string) {
+// getHostnameFromUrl returns the host part of addedUrl, or "" if it cannot be parsed.
+func getHostnameFromUrl(addedUrl string) string {
 	u, err := url.Parse(addedUrl)
 	if err != nil {
-		log.Errorf("error looking up hostname [url: %s] [err: %s]", addedUrl, err)
+		log.Errorf("error looking up hostname [url: %q] [err: %s]", addedUrl, err)
+		return ""
 	}
 	return u.Host
 }
