@@ -3,9 +3,8 @@ package articles
 import (
 	"bytes"
 	"encoding/csv"
-	"fmt"
-	"html/template"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -16,75 +15,89 @@ import (
 
 // AddArticle stores new article into database
 func AddArticle(w http.ResponseWriter, r *http.Request) {
-	queryParam := r.FormValue("url")
-	if len(queryParam) == 0 || queryParam == "about:blank" {
-
-		renderObject := map[string]interface{}{
-			"IsErrorPage":  "true",
-			"errorMessage": "unable to insert empty or about:blank page",
-		}
-		render.DisplayPage(w, r, renderObject)
+	u, err := common.ParseWebURL(r.FormValue("url"))
+	if err != nil {
+		render.DisplayError(w, r, http.StatusBadRequest, "unable to save this page: "+err.Error())
 		return
 	}
 
 	newArticle := Article{
-		URL:   queryParam,
+		URL:   u.String(),
 		Added: time.Now(),
 	}
 
-	err := newArticle.Save()
-	if err != nil {
-		log.Warn("error saving article", "hostname", getHostnameFromUrl(queryParam), "id", newArticle.ID)
+	if err := newArticle.Save(r.Context()); err != nil {
+		log.Errorf("error saving article [hostname: %s]: %s", u.Host, err)
+		render.DisplayError(w, r, http.StatusInternalServerError, "unable to save this page")
+		return
 	}
 
-	// finally output confirmation page
-	renderObject := map[string]interface{}{
-		"IsConfirmation": "true",
-		"hostname":       getHostnameFromUrl(queryParam),
-	}
-	render.DisplayPage(w, r, renderObject)
+	render.DisplayPage(w, r, map[string]interface{}{
+		"IsConfirmation": true,
+		"hostname":       u.Host,
+	})
+}
+
+// recentArticle is one row of the list on the index page.
+type recentArticle struct {
+	Site  string
+	Added string
 }
 
 // IndexPage writes IndexPage to ResponseWriter
 func IndexPage(w http.ResponseWriter, r *http.Request) {
-	host := fmt.Sprint("http://", r.Host) // needed to build bookmarklet
-	renderObject := map[string]interface{}{
-		"IsLandingPage":      "true",
-		"serverLocation":     host,
-		"buildversion":       common.BuildDate,
-		"statsHTML":          template.HTML(getStatsHTML()),
-		"amount":             count(),
-		"LastCrawlTimestamp": humanize.Time(s.LastCrawled),
-		"CrawlCount":         s.CrawlCount,
-		"LastCrawler":        s.LastCrawler,
+	recent := make([]recentArticle, 0, numberOnIndex)
+	for _, a := range getArticles(numberOnIndex) {
+		recent = append(recent, recentArticle{
+			Site:  getHostnameFromUrl(a.URL),
+			Added: humanize.Time(a.Added),
+		})
 	}
-	render.DisplayPage(w, r, renderObject)
+
+	lastCrawled, lastCrawler, crawlCount := s.snapshot()
+	lastCrawlTimestamp := "never"
+	if !lastCrawled.IsZero() {
+		lastCrawlTimestamp = humanize.Time(lastCrawled)
+	}
+
+	render.DisplayPage(w, r, map[string]interface{}{
+		"IsLandingPage":      true,
+		"serverLocation":     serverLocation(r), // needed to build bookmarklet
+		"buildversion":       common.BuildDate,
+		"recent":             recent,
+		"amount":             count(),
+		"LastCrawlTimestamp": lastCrawlTimestamp,
+		"CrawlCount":         crawlCount,
+		"LastCrawler":        lastCrawler,
+	})
+}
+
+// serverLocation returns the scheme and host the browser used to reach this
+// server, honouring X-Forwarded-Proto from a TLS-terminating proxy.
+func serverLocation(r *http.Request) string {
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
 }
 
 // ExportCSV sends csv file to ResponseWriter
 func ExportCSV(w http.ResponseWriter, r *http.Request) {
-	articles := getArticles(count())
-
 	b := &bytes.Buffer{}
 	wr := csv.NewWriter(b)
+	for _, a := range getArticles(-1) {
+		wr.Write([]string{a.URL})
+	}
+	wr.Flush()
 
-	for _, value := range articles {
-		record := []string{value.URL}
-		wr.Write(record)
+	if err := wr.Error(); err != nil {
+		log.Errorf("error writing csv: %s", err)
+		http.Error(w, "could not export articles", http.StatusInternalServerError)
+		return
 	}
 
-	wr.Flush()
 	w.Header().Set("Content-Type", "text/csv")
 	w.Header().Set("Content-Disposition", "attachment;filename=go-read-articles.csv")
 	w.Write(b.Bytes())
-}
-
-func getStatsHTML() string {
-	var stats = "<table><tr><th>Title</th><th>Added</th></tr>"
-
-	articles := getArticles(100)
-	for _, value := range articles {
-		stats += "<tr><td>" + getHostnameFromUrl(value.URL) + "</td><td>" + humanize.Time(value.Added) + "</td></tr>"
-	}
-	return stats
 }

@@ -4,32 +4,35 @@ import (
 	"html/template"
 	"net/http"
 
-	rice "github.com/GeertJohan/go.rice"
+	"github.com/rogierlommers/greedy/static"
 	log "github.com/sirupsen/logrus"
 )
 
-var staticBox *rice.Box
+// page is parsed once at startup; a broken template stops the binary from starting.
+var page = template.Must(template.ParseFS(static.Templates, "index.tmpl"))
 
-func CreateStaticBox() {
-
-	// create rice.box with static files
-	staticBox = rice.MustFindBox("../../static")
-
-	// css files should be exposed through /css endpoint
-	cssFileServer := http.StripPrefix("/static/", http.FileServer(staticBox.HTTPBox()))
-	http.Handle("/static/", cssFileServer)
+// StaticHandler serves the embedded stylesheets under /static/.
+func StaticHandler() http.Handler {
+	return http.StripPrefix("/static/", http.FileServer(http.FS(static.CSS)))
 }
 
+// DisplayPage renders the page template with the given data.
 func DisplayPage(w http.ResponseWriter, r *http.Request, dynamicData interface{}) {
-	templateString, err := staticBox.String("index.tmpl")
-	if err != nil {
-		log.Panicf("render error: %s", err)
-	}
+	displayPage(w, http.StatusOK, dynamicData)
+}
 
-	tmplMessage, err := template.New("messsage").Parse(templateString)
-	if err != nil {
-		log.Panicf("render error: %s", err)
-	}
+// DisplayError renders the error variant of the page with the given status code.
+func DisplayError(w http.ResponseWriter, r *http.Request, status int, message string) {
+	displayPage(w, status, map[string]interface{}{
+		"IsErrorPage":  true,
+		"errorMessage": message,
+	})
+}
 
-	tmplMessage.Execute(w, dynamicData)
+func displayPage(w http.ResponseWriter, status int, data interface{}) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	if err := page.Execute(w, data); err != nil {
+		log.Errorf("render error: %s", err)
+	}
 }

@@ -80,7 +80,18 @@
             </table>
 
             <hr/>
-            {{ .statsHTML }}
+            <table>
+                <tr>
+                    <th>Site</th>
+                    <th>Added</th>
+                </tr>
+                {{range .recent}}
+                <tr>
+                    <td>{{ .Site }}</td>
+                    <td>{{ .Added }}</td>
+                </tr>
+                {{end}}
+            </table>
 
             {{end}}
 

@@ -1,11 +1,12 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
 # config
-VERSION=`git rev-parse HEAD`
-LDFLAGS="-X github.com/rogierlommers/greedy/internal/common.CommitHash=`git rev-parse HEAD` -X github.com/rogierlommers/greedy/internal/common.BuildDate=`date +'%d-%B-%Y/%T'`"
-BINARY="./target/greedy-${VERSION}"
+COMMIT=$(git rev-parse HEAD)
+BUILD_DATE=$(date +'%d-%B-%Y/%T')
+PKG="github.com/rogierlommers/greedy/internal/common"
+LDFLAGS="-s -w -X ${PKG}.CommitHash=${COMMIT} -X ${PKG}.BuildDate=${BUILD_DATE}"
 
-# start build
-mkdir -p ./target
-rice embed-go -i ./internal/render/
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "-s ${LDFLAGS}" -a -installsuffix cgo -o ./bin/greedy main.go
+# start build; static files are embedded with go:embed
+mkdir -p ./bin
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "${LDFLAGS}" -o ./bin/greedy .
