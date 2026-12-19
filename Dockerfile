@@ -1,4 +1,4 @@
-FROM alpine:3.23
+FROM alpine:3.25
 LABEL description="Greedy, a personal readinglist"
 
 # ca-certificates: needed to do GETs through https
